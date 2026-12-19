@@ -1,4 +1,4 @@
-name: Super Mario Odyssey - IPA (base + update 1.4.1 + optional mod, No-BC)
+name: Super Mario Odyssey - IPA (base + optional mod, No-BC)
 
 on:
   workflow_dispatch:
