@@ -1,0 +1,190 @@
+name: Super Mario Odyssey - IPA (base + update 1.4.1 + optional mod, No-BC)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GAME_NAME: Mario_Odyssey
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out NXNative No-BC
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative
+          ref: no-bc
+          path: nxnative
+
+      - name: Check nxnative has a Super Mario Odyssey profile
+        working-directory: nxnative
+        run: |
+          set +e
+          echo "=== Game profiles in this nxnative ==="
+          ls dm/games
+          echo "=== Profiles mentioning Odyssey ==="
+          grep -rIl -i "odyssey" dm/games docs 2>/dev/null | head -20
+          exit 0
+
+      - name: Check available disk space
+        run: df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          brew update
+          brew install python@3.12 xcodegen zstd glslang
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
+
+      - name: Free up disk space
+        run: |
+          set +e
+          echo "=== Before cleanup ==="
+          df -h /
+          for x in /Applications/Xcode*.app; do
+            if [ "$x" != "/Applications/Xcode_27.2.app" ]; then
+              echo "Removing $x"
+              sudo rm -rf "$x"
+            fi
+          done
+          xcrun simctl runtime delete all
+          xcrun simctl delete all
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator"
+          sudo rm -rf "$HOME/Library/Android"
+          sudo rm -rf "$HOME/.dotnet" /usr/local/share/dotnet
+          sudo rm -rf "$HOME/hostedtoolcache"
+          sudo rm -rf "$HOME/Library/Caches"/*
+          brew cleanup -s
+          rm -rf "$(brew --cache)"
+          echo "=== After cleanup ==="
+          df -h /
+          exit 0
+
+      - name: Install Python dependencies
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/nx-venv"
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd gdown
+
+      - name: Download base, update and keys
+        env:
+          BASE_URL: ${{ secrets.ODYSSEY_BASE_NSP_URL }}
+          UPDATE_URL: ${{ secrets.ODYSSEY_UPDATE_NSP_URL }}
+          MOD_URL: ${{ secrets.ODYSSEY_MOD_URL }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+        run: |
+          set -euo pipefail
+          GAME_DIR="$RUNNER_TEMP/mario_odyssey"
+          mkdir -p "$GAME_DIR"
+
+          for name in BASE_URL UPDATE_URL PROD_KEYS; do
+            test -n "${!name}" || { echo "Missing required secret: $name"; exit 1; }
+          done
+
+          "$RUNNER_TEMP/nx-venv/bin/gdown" "$BASE_URL" -O "$GAME_DIR/Mario_Odyssey_Base.nsp"
+          "$RUNNER_TEMP/nx-venv/bin/gdown" "$UPDATE_URL" -O "$GAME_DIR/Mario_Odyssey_Update.nsp"
+
+          printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+          TOTAL_COUNT="$(find "$GAME_DIR" -maxdepth 1 -type f -iname '*.nsp' | wc -l | tr -d ' ')"
+          echo "Total NSP files prepared: $TOTAL_COUNT"
+          test "$TOTAL_COUNT" = "2"
+          test -s "$GAME_DIR/Mario_Odyssey_Base.nsp"
+          test -s "$GAME_DIR/Mario_Odyssey_Update.nsp"
+          test -s "$RUNNER_TEMP/prod.keys"
+          ls -lh "$GAME_DIR"
+          df -h /
+
+      - name: Prepare optional mod
+        env:
+          MOD_URL: ${{ secrets.ODYSSEY_MOD_URL }}
+        run: |
+          set -euo pipefail
+          MOD_DIR="$RUNNER_TEMP/odyssey-mod"
+          rm -rf "$MOD_DIR"; mkdir -p "$MOD_DIR/files" "$MOD_DIR/exefs-patches"
+          : > "$RUNNER_TEMP/mod-args.txt"
+          if [ -z "${MOD_URL:-}" ]; then
+            echo "No ODYSSEY_MOD_URL secret: building without a mod."
+            exit 0
+          fi
+          "$RUNNER_TEMP/nx-venv/bin/gdown" "$MOD_URL" -O "$MOD_DIR/mod.zip"
+          unzip -q "$MOD_DIR/mod.zip" -d "$MOD_DIR/files"
+          echo "=== Mod contents (3 levels) ==="
+          find "$MOD_DIR/files" -maxdepth 3 | head -60
+          # RomFS mods: every folder named romfs that holds files
+          N=0
+          while IFS= read -r d; do
+            if [ -n "$(find "$d" -type f | head -1)" ]; then
+              echo "RomFS overlay: $d"
+              printf '%s\n' "--romfs-overlay" "$d" >> "$RUNNER_TEMP/mod-args.txt"
+              N=$((N + 1))
+            fi
+          done < <(find "$MOD_DIR/files" -type d -name romfs)
+          # ExeFS code patches (.ips / .pchtxt only)
+          P=0
+          while IFS= read -r f; do
+            cp "$f" "$MOD_DIR/exefs-patches/"; P=$((P + 1))
+          done < <(find "$MOD_DIR/files" -type f \( -iname '*.ips' -o -iname '*.pchtxt' \))
+          if [ "$P" -gt 0 ]; then
+            echo "ExeFS patches: $P file(s)"
+            printf '%s\n' "--exefs-patches" "$MOD_DIR/exefs-patches" >> "$RUNNER_TEMP/mod-args.txt"
+          fi
+          # Code plugins that nxnative cannot load
+          if find "$MOD_DIR/files" -type f \( -iname '*.nro' -o -iname 'subsdk*' -o -iname 'main.npdm' \) | grep -q .; then
+            echo "::warning::This mod contains Skyline/plugin code (.nro, subsdk or main.npdm). nxnative cannot load that part; only the romfs and patch files are used."
+          fi
+          if [ "$N" -eq 0 ] && [ "$P" -eq 0 ]; then
+            echo "::error::The mod zip has no romfs folder with files and no .ips/.pchtxt patches. Check the zip contents listed above."
+            exit 1
+          fi
+
+      - name: Build unsigned Super Mario Odyssey IPA
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          printf 'DM_NO_BC_ASTC=all\nDM_PSO_PREBUILD=1\nDM_PRESENT_SNAP=1\n' > "$RUNNER_TEMP/odyssey.env"
+          cat "$RUNNER_TEMP/odyssey.env"
+          MODARGS=()
+          while IFS= read -r a; do MODARGS+=("$a"); done < "$RUNNER_TEMP/mod-args.txt"
+          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/mario_odyssey" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal --title-id 0100000000010000 ${MODARGS[@]+"${MODARGS[@]}"} --env-file "$RUNNER_TEMP/odyssey.env" -o "$RUNNER_TEMP/Mario-Odyssey.ipa"
+
+      - name: Report build results
+        if: always()
+        run: |
+          set +e +o pipefail
+          GAME_DIR="$RUNNER_TEMP/mario_odyssey"
+          IPA="$RUNNER_TEMP/Mario-Odyssey.ipa"
+          echo "=== Disk space now ==="
+          df -h /
+          echo "=== Input NSP sizes ==="
+          ls -lh "$GAME_DIR"/*.nsp
+          echo "=== Output IPA ==="
+          ls -lh "$IPA" || echo "No IPA produced"
+          echo "=== Biggest folders in the build directory ==="
+          du -sh "$GAME_DIR"/* 2>/dev/null | sort -h | tail -10
+          echo "=== Shader, texture, error and failure lines in build logs ==="
+          find "$GAME_DIR" -path '*_build/logs/*' -type f -exec grep -iHE 'shader.*(fail|error)|texture.*(fail|error|unsupported)|error:|failed|skipped|unreadable' {} + | head -150
+          exit 0
+
+      - name: Upload unsigned IPA and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mario-odyssey-unsigned-ipa
+          path: |
+            ${{ runner.temp }}/Mario-Odyssey.ipa
+            ${{ runner.temp }}/mario_odyssey/*_build/logs/**
+            ${{ runner.temp }}/mario_odyssey/*_build/profile/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/prod.keys"
